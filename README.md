@@ -14,7 +14,7 @@ Built as a standalone HTML, CSS, and JavaScript project by **Doc Surreal**.
 - **Additional modulation controls:** Adjust speech parameters through FM Mod, AM Mod, and a third modulation slider. These are parameter offsets, not true FM/AM audio processing.
 - **Looping playback:** Repeat speech until stopped.
 - **Musical notes:** Play notes C through C5 with Web Audio oscillators.
-- **Animated waveform:** Interactive p5.js visualization responsive to speech events and playback state.
+- **Voice-matched waveform:** A scrolling p5.js trace that follows the words, syllables, pauses, pitch, and volume of the speech.
 - **Responsive interface:** Dark-themed single-page layout.
 
 ## Getting started
@@ -55,7 +55,7 @@ No build step, package installation, or backend is required.
 - This project **synthesizes spoken text**. It does **not** currently process microphone input or modify a live person's voice.
 - Available voices and speech quality depend on the browser and operating system.
 - The FM/AM-labeled sliders modify speech rate/pitch and other parameters; they do not implement actual frequency or amplitude modulation of the speech audio stream.
-- The waveform is an animated visualization driven by speech state and events, **not** a measured waveform of the audio output.
+- Browsers do not give pages access to speech audio, so the waveform is **estimated**: loudness comes from the letters in the text, and the browser's word events keep it in time. Voices that send no word events run on estimated timing.
 - Speech synthesis behavior, including voice availability and boundary events, may vary across browsers.
 - The page is intended as a creative experiment; automated cross-browser testing has not been established.
 

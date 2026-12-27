@@ -645,7 +645,6 @@
   let voices = [];
   let loopMode = false;
   const defaultSentence = "My voice is my passport, verify me.";
-  let speechPulseTimer = null;
 
   function populateVoices() {
     voices = speechSynthesis.getVoices();
@@ -700,37 +699,110 @@
   }
   speechSynthesis.onvoiceschanged = populateVoices;
 
+  // Browsers do not share the audio of speechSynthesis with the page, so the
+  // wave cannot read the sound itself. Instead, the text is split into rough
+  // speech sounds (loud vowels, softer consonants, hiss, silence), and the
+  // browser's word events keep that sequence in time with the voice.
+  const SOUNDS = [
+    { match: /^(sh|ch|th|ph|[szfvhxj])/, length: 0.8, level: 0.3, hiss: 1 },
+    { match: /^(ng|[mnlrw])/, length: 0.7, level: 0.5, hiss: 0 },
+    { match: /^(ck|qu|[pbtdkgcq])/, length: 0.5, level: 0.1, hiss: 0.5 },
+    { match: /^[ao][aeiouy]*/, length: 1.6, level: 1, hiss: 0 },
+    { match: /^[eiuy][aeiouy]*/, length: 1.4, level: 0.8, hiss: 0 },
+    { match: /^\d/, length: 3, level: 0.85, hiss: 0.1 },
+    { match: /^[,;:]/, length: 3, level: 0, hiss: 0 },
+    { match: /^[.!?]/, length: 5, level: 0, hiss: 0 },
+    { match: /^\s+/, length: 0.3, level: 0, hiss: 0, gap: true },
+    { match: /^\p{L}/u, length: 1.6, level: 0.8, hiss: 0.1 }, // other alphabets
+  ];
+
+  function textToSounds(text) {
+    // Drop accents one character at a time, so positions still match the text.
+    const plain = Array.from({ length: text.length }, (_, i) =>
+      text[i].normalize('NFD')[0].toLowerCase()).join('');
+    const sounds = [];
+    let i = 0;
+    while (i < plain.length) {
+      const rest = plain.slice(i);
+      const silentE = /^e(?![a-z])/.test(rest) && /[aeiouy][a-z]*[^aeiouy\W]$/.test(plain.slice(0, i));
+      const sound = silentE ? null : SOUNDS.find((s) => s.match.test(rest));
+      if (!sound) { i += 1; continue; }
+      const size = rest.match(sound.match)[0].length;
+      sounds.push({ at: i, ...sound });
+      i += size;
+    }
+    return sounds;
+  }
+
+  const voiceTrack = {
+    sounds: [], index: 0, startedAt: 0, msPerUnit: 75,
+    playing: false, hasWordEvents: false, lastWord: null, volume: 1, pitch: 1,
+
+    start(utterance) {
+      this.sounds = textToSounds(utterance.text);
+      this.index = 0;
+      this.startedAt = performance.now();
+      this.msPerUnit = 75 / utterance.rate;
+      this.hasWordEvents = false;
+      this.lastWord = null;
+      this.volume = Math.min(1, Math.max(0, utterance.volume));
+      this.pitch = utterance.pitch;
+      this.playing = true;
+    },
+
+    stop() { this.playing = false; },
+
+    // Called when the voice reaches a word: jump there, and learn its real speed.
+    sync(charIndex) {
+      const next = this.sounds.findIndex((s) => s.at >= charIndex);
+      if (next < 0) return;
+      const now = performance.now();
+      if (this.lastWord && next > this.lastWord.index) {
+        const units = this.sounds.slice(this.lastWord.index, next).reduce((sum, s) => sum + s.length, 0);
+        const measured = (now - this.lastWord.time) / units;
+        this.msPerUnit += (Math.min(250, Math.max(20, measured)) - this.msPerUnit) * 0.4;
+      }
+      this.hasWordEvents = true;
+      this.lastWord = { index: next, time: now };
+      this.index = next;
+      this.startedAt = now;
+    },
+
+    // Loudness (0 to 1) and hiss (0 to 1) of the sound being spoken now.
+    read() {
+      const silent = { level: 0, hiss: 0 };
+      if (!this.playing) return silent;
+      const now = performance.now();
+      let sound = this.sounds[this.index];
+      while (sound && now - this.startedAt > sound.length * this.msPerUnit) {
+        // Wait in the gap between words until the voice reaches the next one.
+        if (sound.gap && this.hasWordEvents) return silent;
+        this.startedAt += sound.length * this.msPerUnit;
+        this.index += 1;
+        sound = this.sounds[this.index];
+      }
+      if (!sound) return silent;
+      const progress = (now - this.startedAt) / (sound.length * this.msPerUnit);
+      const swell = 0.55 + 0.45 * Math.sin(Math.PI * progress);
+      return { level: sound.level * swell * this.volume, hiss: sound.hiss };
+    },
+  };
+
   function speakText(text) {
     const spoken = new SpeechSynthesisUtterance(text || nameInput.value || "Hello!");
     spoken.voice = voices[voiceSelect.value];
     spoken.rate = parseFloat(rateSlider.value) + parseFloat(mod2.value) * 0.01;
     spoken.pitch = parseFloat(pitchSlider.value) + parseFloat(mod1.value) * 0.01;
     spoken.volume = parseFloat(volumeSlider.value) - parseFloat(mod3.value) * 0.05;
-    spoken.onstart = () => {
-      speechTarget = 0.8;
-      if (speechPulseTimer) clearInterval(speechPulseTimer);
-      speechPulseTimer = setInterval(() => {
-        if (!speechSynthesis.speaking) return;
-        speechTarget = Math.max(speechTarget, 0.9);
-      }, 140);
-    };
+    spoken.onstart = () => voiceTrack.start(spoken);
     spoken.onboundary = (event) => {
-      if (event.name === 'word') {
-        speechTarget = 1.0;
-        for (let i = 0; i < zoneCount; i += 1) {
-          zonePulses[i] = 1;
-          zonePhases[i] = Math.random() * Math.PI * 2;
-        }
-      }
+      if (event.name !== 'sentence') voiceTrack.sync(event.charIndex);
     };
     spoken.onend = () => {
-      speechTarget = 0;
-      if (speechPulseTimer) {
-        clearInterval(speechPulseTimer);
-        speechPulseTimer = null;
-      }
+      voiceTrack.stop();
       if (loopMode) speakText(text);
     };
+    spoken.onerror = () => voiceTrack.stop();
     speechSynthesis.speak(spoken);
   }
 
@@ -744,11 +816,7 @@
     loopMode = false;
     loopBtn.classList.remove('active');
     speechSynthesis.cancel();
-    speechTarget = 0;
-    if (speechPulseTimer) {
-      clearInterval(speechPulseTimer);
-      speechPulseTimer = null;
-    }
+    voiceTrack.stop();
   }
 
   function playKey(note) {
@@ -817,16 +885,15 @@
   }
 </script>
 <script>
-        // P5.js sketch for wave animation
-        let angle = 0;
-        let radius = 85;
-        let stretchX = 1.9;
-        let repellerRadius = 10;
-        let speechEnergy = 0;
-        let speechTarget = 0;
-        const zoneCount = 8;
-        const zonePulses = new Array(zoneCount).fill(0);
-        const zonePhases = Array.from({ length: zoneCount }, (_, i) => i * 0.7);
+        // P5.js sketch: a scrolling trace of the voice, newest sound on the right
+        const POINT_GAP = 3;        // pixels between points
+        const POINTS_PER_SECOND = 90;
+        const trace = [];
+        let level = 0;
+        let hiss = 0;
+        let phase = 0;
+        let drift = 0;
+        let pointsDue = 0;
 
         function setup() {
             const canvas = createCanvas(560, 110);
@@ -844,26 +911,42 @@
             const w = Math.max(100, wrap.clientWidth);
             const h = Math.max(60, wrap.clientHeight);
             resizeCanvas(w, h);
+            const count = Math.ceil(w / POINT_GAP) + 1;
+            while (trace.length < count) trace.unshift({ tone: 0, soft: 0 });
+            trace.splice(0, trace.length - count);
+        }
+
+        function addPoint() {
+            const now = voiceTrack.read();
+            level += (now.level - level) * (now.level > level ? 0.5 : 0.3);
+            hiss += (now.hiss - hiss) * 0.4;
+            phase += 0.45 + voiceTrack.pitch * 0.3; // higher pitch, tighter waves
+            const voiced = Math.sin(phase) * 0.8 + Math.sin(phase * 2.1) * 0.2;
+            const noisy = Math.random() * 2 - 1;
+            trace.push({
+                tone: level * (voiced * (1 - hiss) + noisy * hiss),
+                soft: level * Math.sin(phase * 0.5)
+            });
+            trace.shift();
         }
 
         function draw() {
             clear();
-            translate(width / 2, height / 2);
+            translate(0, height / 2);
 
-            const mx = mouseX - width / 2;
+            // Add points by elapsed time, so the speed is the same on every screen
+            pointsDue += Math.min(deltaTime, 100) / 1000 * POINTS_PER_SECOND;
+            while (pointsDue >= 1) {
+                addPoint();
+                pointsDue -= 1;
+            }
+            drift += deltaTime / 1000;
+
+            const reach = height * 0.54;
+            const mx = mouseX;
             const my = mouseY - height / 2;
-            if (window.speechSynthesis && window.speechSynthesis.speaking) {
-                speechTarget = Math.max(speechTarget, 1.0);
-            }
-            speechEnergy = lerp(speechEnergy, speechTarget, 0.18);
-            speechTarget = Math.max(0, speechTarget - 0.05);
-            const ampScale = 0.25 + speechEnergy * 1.55;
-            for (let i = 0; i < zoneCount; i += 1) {
-                zonePulses[i] = Math.max(0, zonePulses[i] - 0.06);
-                zonePhases[i] += 0.18 + speechEnergy * 0.45;
-            }
 
-            function drawWaveLine(yOffset, strokeColor, weight, glow, baseAmp, noiseAmp, reactAmp, pullStrength) {
+            function drawWaveLine(strokeColor, weight, glow, tone, soft, pull) {
                 noFill();
                 stroke(strokeColor);
                 strokeWeight(weight);
@@ -871,45 +954,20 @@
                 drawingContext.shadowColor = strokeColor;
 
                 beginShape();
-                for (let x = -width / 2; x <= width / 2; x += 4) {
-                    const xNorm = map(x, -width / 2, width / 2, 0, 4);
-                    const speechBoost = ampScale;
-                    const zoneIndex = Math.min(
-                        zoneCount - 1,
-                        Math.max(0, Math.floor(map(x, -width / 2, width / 2, 0, zoneCount)))
-                    );
-                    const zonePower = zonePulses[zoneIndex];
-                    const zonePhase = zonePhases[zoneIndex];
-                    let y = yOffset;
-                    y += sin(xNorm * 3 + angle * 2.2) * baseAmp * speechBoost * 1.2;
-                    y += cos(xNorm * 5 - angle * 1.8) * (baseAmp * 0.7) * speechBoost * 1.2;
-                    y += map(noise(xNorm, angle * 0.6), 0, 1, -noiseAmp, noiseAmp) * speechBoost * 1.2;
-                    const spikeA = sin(xNorm * 8 + zonePhase);
-                    const spikeB = cos(xNorm * 12 - zonePhase * 0.7);
-                    const spikeSharpA = Math.sign(spikeA) * pow(Math.abs(spikeA), 2.4);
-                    const spikeSharpB = Math.sign(spikeB) * pow(Math.abs(spikeB), 2.1);
-                    y += spikeSharpA * (24 + speechEnergy * 40) * zonePower;
-                    y += spikeSharpB * (16 + speechEnergy * 30) * zonePower;
-
+                trace.forEach((point, i) => {
+                    const x = i * POINT_GAP;
+                    let y = constrain(point.tone * tone + point.soft * soft, -0.85, 0.85) * reach;
+                    y += Math.sin(x * 0.02 + drift * 1.3) * 2 * pull; // gentle idle drift
                     const d = dist(x, y, mx, my);
-                    if (d < 70) {
-                        const force = pow(map(d, 0, 70, 1, 0), 1.5);
-                        y += sin(angle * 3 + xNorm * 4) * force * reactAmp * speechBoost * 1.4;
-                        y -= (my - y) * force * pullStrength * (0.8 + speechEnergy * 0.9);
-                    }
-
+                    if (d < 70) y += (my - y) * pow(1 - d / 70, 1.5) * 0.2 * pull;
                     vertex(x, y);
-                }
+                });
                 endShape();
             }
 
-            // Centered, steadier blue line
-            drawWaveLine(0, 'rgba(135, 206, 250, 0.75)', 2, 10, 3, 3, 4, 0.06);
-            // Overlapping, more reactive line
-            drawWaveLine(0, 'rgba(177, 156, 217, 0.95)', 2.5, 15, 7, 8, 14, 0.2);
-            drawWaveLine(0, 'rgba(147, 112, 219, 0.8)', 1.5, 8, 7, 8, 10, 0.16);
-
-            angle += 0.016 + speechEnergy * 0.07;
+            drawWaveLine('rgba(135, 206, 250, 0.75)', 2, 10, 0, 0.6, 0.5);
+            drawWaveLine('rgba(147, 112, 219, 0.8)', 1.5, 8, -0.6, 0, 1.5);
+            drawWaveLine('rgba(177, 156, 217, 0.95)', 2.5, 15, 1, 0, 1);
         }
 </script>
 </body>

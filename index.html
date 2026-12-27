@@ -690,6 +690,7 @@
 
   let voices = [];
   let loopMode = false;
+  let voicePicked = false;
   const defaultSentence = "My voice is my passport, verify me.";
 
   // ---- Studio voices: real audio through the Web Audio API ----
@@ -927,7 +928,12 @@
       voiceSelect.appendChild(optgroup);
     });
 
-    if (previousValue) voiceSelect.value = previousValue;
+    // Start with a browser voice (Google English if there is one, else the first).
+    // Browsers list their voices late, so only keep a choice the visitor made.
+    const googleEnglish = voices.findIndex((voice) =>
+      /google/i.test(voice.name) && /^en/i.test(voice.lang));
+    if (voicePicked) voiceSelect.value = previousValue;
+    else if (voices.length) voiceSelect.value = String(Math.max(0, googleEnglish));
     if (!voiceSelect.value) voiceSelect.value = 'studio:' + STUDIO_VOICES[0].id;
     updateStudioControls();
   }
@@ -1096,6 +1102,7 @@
   loopBtn.addEventListener("click", toggleLoop);
 
   voiceSelect.addEventListener("change", () => {
+    voicePicked = true;
     stopSpeech();
     updateStudioControls();
   });

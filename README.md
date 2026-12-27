@@ -4,6 +4,8 @@ A browser-based text-to-speech playground with voice selection, adjustable speec
 
 Built as a standalone HTML, CSS, and JavaScript project by **Doc Surreal**.
 
+**[Live demo](https://docsurreal.github.io/Voice-Modulator/)**
+
 ## Features
 
 - **Text to speech:** Enter text and play it with your browser's available synthesized voices.

@@ -465,6 +465,21 @@
       50% { transform: translate(-50%, -50%) scale(1.35); opacity: 0.6; }
     }
 
+    .status {
+      min-height: 1.3em;
+      margin: 0 0 6px;
+      text-align: center;
+      font-size: 0.85rem;
+      color: #c8b4ff;
+    }
+    .mod-selects {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .mod-selects select { width: 100%; }
+    .studio-only:disabled { opacity: 0.35; cursor: not-allowed; }
     .footer {
       margin-top: auto;
       padding-top: 28px;
@@ -501,7 +516,7 @@
             margin: 20px auto;
             width: 560px;
             height: 110px;
-            max-width: 92vw;
+            max-width: 100%;
             padding: 0;
             box-sizing: border-box;
             padding-bottom: 8px;
@@ -531,6 +546,8 @@
   <h1>Voice Modulator</h1>
 
   <div id="waveCanvas"></div>
+
+  <p id="status" class="status" role="status"></p>
 
   <label for="voiceSelect">Select Voice:</label>
   <select id="voiceSelect"></select>
@@ -568,9 +585,9 @@
             <label class="knob-label">Volume</label>
           </div>
           <div class="knob-wrapper">
-            <div class="data-screen" id="filterDisplay">5</div>
-            <input type="range" id="mod3" min="0" max="10" step="1" value="5">
-            <label class="knob-label">Filter Mod</label>
+            <div class="data-screen" id="filterDisplay">0</div>
+            <input type="range" id="mod3" min="0" max="10" step="0.1" value="0" class="studio-only">
+            <label class="knob-label" for="mod3">Filter Mod</label>
           </div>
         </div>
       </div>
@@ -581,16 +598,36 @@
         <i data-lucide="circle-gauge"></i> Modulators <span class="panel-caret"></span>
       </button>
       <div class="panel-body">
+        <div class="mod-selects">
+          <div>
+            <label for="modPattern">Pattern:</label>
+            <select id="modPattern" class="studio-only"></select>
+          </div>
+          <div>
+            <label for="modWave">Shape:</label>
+            <select id="modWave" class="studio-only">
+              <option value="sine">Sine</option>
+              <option value="square">Square</option>
+              <option value="triangle">Triangle</option>
+              <option value="sawtooth">Sawtooth</option>
+            </select>
+          </div>
+        </div>
         <div class="controls">
           <div class="knob-wrapper">
-            <div class="data-screen" id="fmDisplay">5</div>
-            <input type="range" id="mod1" min="0" max="10" step="1" value="5">
-            <label class="knob-label">FM Mod</label>
+            <div class="data-screen" id="speedDisplay">5</div>
+            <input type="range" id="modSpeed" min="0.1" max="60" step="0.1" value="5" class="studio-only">
+            <label class="knob-label" for="modSpeed">Speed Hz</label>
           </div>
           <div class="knob-wrapper">
-            <div class="data-screen" id="amDisplay">5</div>
-            <input type="range" id="mod2" min="0" max="10" step="1" value="5">
-            <label class="knob-label">AM Mod</label>
+            <div class="data-screen" id="fmDisplay">0</div>
+            <input type="range" id="mod1" min="0" max="10" step="0.1" value="0" class="studio-only">
+            <label class="knob-label" for="mod1">FM Mod</label>
+          </div>
+          <div class="knob-wrapper">
+            <div class="data-screen" id="amDisplay">0</div>
+            <input type="range" id="mod2" min="0" max="10" step="0.1" value="0" class="studio-only">
+            <label class="knob-label" for="mod2">AM Mod</label>
           </div>
         </div>
       </div>
@@ -619,15 +656,20 @@
 <footer class="footer">Doc Surreal - Voice Modulator</footer>
 
 <script>
-  const sliders = ["rate", "pitch", "volume", "mod1", "mod2", "mod3"];
-  sliders.forEach(id => {
-    const slider = document.getElementById(id + "Slider") || document.getElementById(id);
-    const display = document.getElementById(id + "Display");
-    if (slider && display) {
-      slider.addEventListener("input", () => {
-        display.textContent = slider.value;
-      });
-    }
+  const displays = {
+    rateSlider: "rateDisplay", pitchSlider: "pitchDisplay", volumeSlider: "volumeDisplay",
+    mod1: "fmDisplay", mod2: "amDisplay", mod3: "filterDisplay", modSpeed: "speedDisplay"
+  };
+
+  function showValue(id) {
+    document.getElementById(displays[id]).textContent = document.getElementById(id).value;
+  }
+
+  Object.keys(displays).forEach(id => {
+    document.getElementById(id).addEventListener("input", () => {
+      showValue(id);
+      studio.update();
+    });
   });
 
   const voiceSelect = document.getElementById("voiceSelect");
@@ -638,6 +680,10 @@
   const mod1 = document.getElementById("mod1");
   const mod2 = document.getElementById("mod2");
   const mod3 = document.getElementById("mod3");
+  const modSpeed = document.getElementById("modSpeed");
+  const modWave = document.getElementById("modWave");
+  const modPattern = document.getElementById("modPattern");
+  const statusText = document.getElementById("status");
   const loopBtn = document.getElementById("loopBtn");
   const speakBtn = document.getElementById("speakBtn");
   const stopBtn = document.getElementById("stopBtn");
@@ -646,10 +692,207 @@
   let loopMode = false;
   const defaultSentence = "My voice is my passport, verify me.";
 
+  // ---- Studio voices: real audio through the Web Audio API ----
+  //
+  //   voice -> filter -> AM gain -> volume -> analyser -> speakers
+  //     ^                  ^                     |
+  //     FM oscillator      AM oscillator         the wave is drawn from here
+
+  const STUDIO_VOICES = [
+    { id: 'm1', name: 'Atlas (studio)' },
+    { id: 'f2', name: 'Nova (studio)' },
+    { id: 'm3', name: 'Onyx (studio)' },
+    { id: 'f5', name: 'Lyra (studio)' },
+    { id: 'croak', name: 'Croak (studio)' },
+    { id: 'whisper', name: 'Whisper (studio)' }
+  ];
+
+  // Modulation patterns from Doc Surreal's Dual Bank Audio Synthesizer:
+  // [name, type, shape, speed in Hz, depth]
+  const PATTERNS = [
+    ['Pulse Massage', 'am', 'sine', 2, 0.8], ['Slow Breath', 'am', 'triangle', 0.2, 0.6],
+    ['Flutter', 'fm', 'sine', 10, 0.2], ['Drone Rise', 'fm', 'sawtooth', 0.5, 0.9],
+    ['Circle Drift', 'combo', 'triangle', 1.5, 0.5], ['Tremor Echo', 'am', 'square', 6, 0.3],
+    ['Phase Pulse', 'combo', 'sine', 3.5, 0.7], ['Ping Pong', 'am', 'sine', 1.2, 0.5],
+    ['Shimmer Fade', 'fm', 'triangle', 8, 0.1], ['Deep Ocean', 'am', 'sine', 0.1, 1],
+    ['Heartbeat', 'am', 'square', 1.3, 0.6], ['Spine Tingler', 'fm', 'sawtooth', 3, 0.9],
+    ['Echo Chamber', 'combo', 'triangle', 1, 0.4], ['Wormhole', 'fm', 'sine', 0.8, 0.7],
+    ['Flicker Beam', 'am', 'square', 9, 0.2], ['Moon Sweep', 'am', 'sine', 0.6, 0.5],
+    ['Radiant Core', 'fm', 'triangle', 2, 0.8], ['Neon Drift', 'combo', 'sine', 2.2, 0.6],
+    ['Echo Mirage', 'am', 'triangle', 1.1, 0.7], ['Throat Drone', 'fm', 'square', 0.4, 0.9],
+    ['Sun Pulse', 'am', 'sine', 0.7, 1], ['Cosmic Bubble', 'combo', 'triangle', 1.9, 0.5],
+    ['Soft Gaze', 'am', 'sine', 0.3, 0.4], ['Glitch Spark', 'fm', 'square', 14, 0.3],
+    ['Resonant Echo', 'am', 'triangle', 0.6, 0.5], ['Static Hum', 'fm', 'sawtooth', 4, 0.1],
+    ['Diamond Breath', 'am', 'sine', 0.4, 0.9], ['Fractal Pulse', 'combo', 'triangle', 2.4, 0.5],
+    ['Vortex Swing', 'am', 'sawtooth', 1.6, 0.8], ['Shadow Flow', 'fm', 'sine', 0.9, 0.4]
+  ];
+
+  modPattern.appendChild(new Option('No modulation', ''));
+  PATTERNS.forEach(([name], i) => modPattern.appendChild(new Option(name, i)));
+
+  // A pattern just sets the controls below it, so it can be tweaked afterwards.
+  modPattern.addEventListener('change', () => {
+    const [, type, shape, speed, depth] = PATTERNS[modPattern.value] || ['', '', 'sine', 5, 0];
+    modWave.value = shape;
+    modSpeed.value = speed;
+    mod1.value = type === 'am' ? 0 : depth * 10;
+    mod2.value = type === 'fm' ? 0 : depth * 10;
+    ['modSpeed', 'mod1', 'mod2'].forEach(showValue);
+    studio.update();
+  });
+  modWave.addEventListener('change', () => studio.update());
+
+  // Runs in a worker, so the page stays smooth while the voice is made.
+  // meSpeak (eSpeak) returns the speech as WAV data. It is licensed under the GPL.
+  function voiceWorker() {
+    const CDN = 'https://cdn.jsdelivr.net/npm/mespeak@2.0.2/';
+    const get = async (path) => {
+      const response = await fetch(CDN + path);
+      if (!response.ok) throw new Error(path + ' ' + response.status);
+      return response;
+    };
+    const loadModule = async (path, dependency) => {
+      const code = await (await get(path)).text();
+      const module = { exports: {} };
+      new Function('module', 'exports', 'require', code)(module, module.exports, () => dependency);
+      return module.exports;
+    };
+    const ready = (async () => {
+      const [engine, config, voice] = await Promise.all([
+        loadModule('src/ESpeak.js'),
+        get('src/mespeak_config.json').then((r) => r.json()),
+        get('voices/en/en-us.json').then((r) => r.json())
+      ]);
+      const meSpeak = await loadModule('src/index.js', engine);
+      meSpeak.loadConfig(config);
+      meSpeak.loadVoice(voice);
+      return meSpeak;
+    })();
+    ready.catch(() => {});
+    self.onmessage = async ({ data }) => {
+      try {
+        const wav = (await ready).speak(data.text, { ...data.options, rawdata: 'array' });
+        if (!wav) throw new Error('No audio was made');
+        const buffer = new Uint8Array(wav).buffer;
+        self.postMessage({ id: data.id, buffer }, [buffer]);
+      } catch (error) {
+        self.postMessage({ id: data.id, error: String(error) });
+      }
+    };
+  }
+
+  const studio = {
+    ctx: null, nodes: null, source: null, worker: null, request: 0, waiting: new Map(),
+
+    // Start the download early, so the first Speak is quick.
+    load() {
+      if (this.worker) return;
+      const code = new Blob(['(' + voiceWorker + ')()'], { type: 'text/javascript' });
+      this.worker = new Worker(URL.createObjectURL(code));
+      this.worker.onmessage = ({ data }) => {
+        const job = this.waiting.get(data.id);
+        this.waiting.delete(data.id);
+        if (job) data.error ? job.reject(new Error(data.error)) : job.resolve(data.buffer);
+      };
+    },
+
+    // The audio context has to be created or resumed by a click.
+    open() {
+      if (!this.ctx) {
+        const ctx = this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const nodes = this.nodes = {
+          filter: ctx.createBiquadFilter(), am: ctx.createGain(), amDepth: ctx.createGain(),
+          fmDepth: ctx.createGain(), lfo: ctx.createOscillator(),
+          volume: ctx.createGain(), analyser: ctx.createAnalyser()
+        };
+        nodes.filter.type = 'lowpass';
+        nodes.analyser.fftSize = 4096;
+        nodes.filter.connect(nodes.am).connect(nodes.volume).connect(nodes.analyser).connect(ctx.destination);
+        nodes.lfo.connect(nodes.amDepth).connect(nodes.am.gain);
+        nodes.lfo.connect(nodes.fmDepth);
+        nodes.lfo.start();
+        this.update();
+      }
+      if (this.ctx.state !== 'running') this.ctx.resume();
+    },
+
+    // Send the slider values to the audio nodes. Works while the voice is speaking.
+    update() {
+      if (!this.ctx) return;
+      const n = this.nodes;
+      const set = (param, value) => param.setTargetAtTime(value, this.ctx.currentTime, 0.02);
+      const am = mod2.value / 10;
+      n.lfo.type = modWave.value;
+      set(n.lfo.frequency, parseFloat(modSpeed.value));
+      set(n.am.gain, 1 - am / 2);          // AM: loudness swings between 1 and 1 - am
+      set(n.amDepth.gain, am / 2);
+      set(n.fmDepth.gain, mod1.value / 10 * 0.35); // FM: speed and pitch swing by up to 35%
+      const open = Math.min(20000, this.ctx.sampleRate / 2);
+      set(n.filter.frequency, open * Math.pow(400 / open, mod3.value / 10));
+      set(n.volume.gain, parseFloat(volumeSlider.value));
+    },
+
+    async speak(text, variant, onDone) {
+      this.open();
+      this.load();
+      const id = ++this.request;
+      const slow = setTimeout(() => {
+        if (id === this.request) statusText.textContent = 'Loading voice...';
+      }, 300);
+      try {
+        const wav = await new Promise((resolve, reject) => {
+          this.waiting.set(id, { resolve, reject });
+          this.worker.postMessage({ id, text, options: {
+            variant,
+            speed: Math.round(165 * rateSlider.value),
+            pitch: Math.min(99, Math.round(50 * pitchSlider.value))
+          } });
+        });
+        const buffer = await this.ctx.decodeAudioData(wav);
+        if (id !== this.request) return; // stopped or replaced while loading
+        statusText.textContent = '';
+        const source = this.source = this.ctx.createBufferSource();
+        source.buffer = buffer;
+        this.nodes.fmDepth.connect(source.playbackRate);
+        source.connect(this.nodes.filter);
+        source.onended = () => {
+          this.nodes.fmDepth.disconnect();
+          if (this.source !== source) return;
+          this.source = null;
+          onDone();
+        };
+        source.start();
+      } catch (error) {
+        console.error(error);
+        if (id !== this.request) return;
+        statusText.textContent = 'The studio voice could not load. Pick a browser voice, or reload the page to try again.';
+      } finally {
+        clearTimeout(slow);
+      }
+    },
+
+    stop() {
+      this.request += 1;
+      if (this.source) {
+        const source = this.source;
+        this.source = null;
+        source.onended = null;
+        source.stop();
+        this.nodes.fmDepth.disconnect();
+      }
+      if (statusText.textContent === 'Loading voice...') statusText.textContent = '';
+    }
+  };
+
   function populateVoices() {
-    voices = speechSynthesis.getVoices();
+    voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
     const previousValue = voiceSelect.value;
     voiceSelect.innerHTML = '';
+
+    const studioGroup = document.createElement('optgroup');
+    studioGroup.label = 'Studio voices (real audio, can be modulated)';
+    STUDIO_VOICES.forEach(({ id, name }) => studioGroup.appendChild(new Option(name, 'studio:' + id)));
+    voiceSelect.appendChild(studioGroup);
 
     const languageNames = typeof Intl !== 'undefined' && Intl.DisplayNames
       ? new Intl.DisplayNames(['en'], { type: 'language' })
@@ -674,7 +917,7 @@
 
     Array.from(groups.entries()).forEach(([groupLabel, items]) => {
       const optgroup = document.createElement('optgroup');
-      optgroup.label = groupLabel;
+      optgroup.label = 'Browser: ' + groupLabel;
       items.forEach(({ voice, index }) => {
         const option = document.createElement("option");
         option.value = index;
@@ -684,24 +927,15 @@
       voiceSelect.appendChild(optgroup);
     });
 
-    const googleEnglishIndex = voices.findIndex(
-      (voice) =>
-        voice.name && voice.lang &&
-        voice.name.toLowerCase().includes('google') &&
-        voice.lang.toLowerCase().startsWith('en')
-    );
-
-    if (previousValue) {
-      voiceSelect.value = previousValue;
-    } else if (googleEnglishIndex >= 0) {
-      voiceSelect.value = String(googleEnglishIndex);
-    }
+    if (previousValue) voiceSelect.value = previousValue;
+    if (!voiceSelect.value) voiceSelect.value = 'studio:' + STUDIO_VOICES[0].id;
+    updateStudioControls();
   }
-  speechSynthesis.onvoiceschanged = populateVoices;
+  if (window.speechSynthesis) speechSynthesis.onvoiceschanged = populateVoices;
 
-  // Browsers do not share the audio of speechSynthesis with the page, so the
-  // wave cannot read the sound itself. Instead, the text is split into rough
-  // speech sounds (loud vowels, softer consonants, hiss, silence), and the
+  // BROWSER VOICES ONLY: browsers do not share the audio of speechSynthesis with
+  // the page, so for those voices the wave is estimated. The text is split into
+  // rough speech sounds (loud vowels, softer consonants, hiss, silence), and the
   // browser's word events keep that sequence in time with the voice.
   const SOUNDS = [
     { match: /^(sh|ch|th|ph|[szfvhxj])/, length: 0.8, level: 0.3, hiss: 1 },
@@ -788,35 +1022,68 @@
     },
   };
 
+  function usingStudioVoice() {
+    return voiceSelect.value.startsWith('studio:');
+  }
+
+  // Browser voices give no access to their audio, so effects cannot reach them.
+  function updateStudioControls() {
+    const on = usingStudioVoice();
+    document.querySelectorAll('.studio-only').forEach((el) => { el.disabled = !on; });
+    statusText.textContent = on ? '' : 'Filter and modulators need a studio voice. This wave is estimated.';
+  }
+
   function speakText(text) {
-    const spoken = new SpeechSynthesisUtterance(text || nameInput.value || "Hello!");
-    spoken.voice = voices[voiceSelect.value];
-    spoken.rate = parseFloat(rateSlider.value) + parseFloat(mod2.value) * 0.01;
-    spoken.pitch = parseFloat(pitchSlider.value) + parseFloat(mod1.value) * 0.01;
-    spoken.volume = parseFloat(volumeSlider.value) - parseFloat(mod3.value) * 0.05;
-    spoken.onstart = () => voiceTrack.start(spoken);
+    const words = text || nameInput.value || "Hello!";
+    stopSound();
+    if (usingStudioVoice()) {
+      studio.speak(words, voiceSelect.value.slice(7), () => { if (loopMode) speakText(text); });
+    } else {
+      speakWithBrowser(words, () => { if (loopMode) speakText(text); });
+    }
+  }
+
+  let currentUtterance = null;
+
+  function speakWithBrowser(words, onDone) {
+    if (!window.speechSynthesis) return;
+    const spoken = new SpeechSynthesisUtterance(words);
+    currentUtterance = spoken;
+    const isCurrent = () => currentUtterance === spoken;
+    spoken.voice = voices[voiceSelect.value] || null;
+    spoken.rate = parseFloat(rateSlider.value);
+    spoken.pitch = parseFloat(pitchSlider.value);
+    spoken.volume = parseFloat(volumeSlider.value);
+    spoken.onstart = () => { if (isCurrent()) voiceTrack.start(spoken); };
     spoken.onboundary = (event) => {
-      if (event.name !== 'sentence') voiceTrack.sync(event.charIndex);
+      if (isCurrent() && event.name !== 'sentence') voiceTrack.sync(event.charIndex);
     };
     spoken.onend = () => {
+      if (!isCurrent()) return;
       voiceTrack.stop();
-      if (loopMode) speakText(text);
+      onDone();
     };
-    spoken.onerror = () => voiceTrack.stop();
+    spoken.onerror = () => { if (isCurrent()) voiceTrack.stop(); };
     speechSynthesis.speak(spoken);
+  }
+
+  function stopSound() {
+    currentUtterance = null;
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    voiceTrack.stop();
+    studio.stop();
   }
 
   function toggleLoop() {
     loopMode = !loopMode;
     loopBtn.classList.toggle('active', loopMode);
-    if (!loopMode) speechSynthesis.cancel();
+    if (!loopMode) stopSound();
   }
 
   function stopSpeech() {
     loopMode = false;
     loopBtn.classList.remove('active');
-    speechSynthesis.cancel();
-    voiceTrack.stop();
+    stopSound();
   }
 
   function playKey(note) {
@@ -828,7 +1095,14 @@
   stopBtn.addEventListener("click", stopSpeech);
   loopBtn.addEventListener("click", toggleLoop);
 
+  voiceSelect.addEventListener("change", () => {
+    stopSpeech();
+    updateStudioControls();
+  });
+
   nameInput.value = defaultSentence;
+  populateVoices();
+  window.addEventListener('load', () => studio.load());
 
   if (window.lucide) {
     lucide.createIcons();
@@ -857,12 +1131,9 @@
       'C5': 523.25, // C5
   };
 
-  let audioCtx; // Declare audio context once
-
   function playTone(note) {
-      if (!audioCtx) {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      }
+      studio.open();
+      const audioCtx = studio.ctx;
       const frequency = noteFrequencies[note];
       if (!frequency) return; // Exit if note not found
 
@@ -870,7 +1141,7 @@
       const gainNode = audioCtx.createGain();
 
       oscillator.connect(gainNode);
-      gainNode.connect(audioCtx.destination);
+      gainNode.connect(studio.nodes.analyser); // so the wave shows the note too
 
       oscillator.type = 'sine'; // Sine wave for a clean musical tone
       oscillator.frequency.setValueAtTime(frequency, audioCtx.currentTime);
@@ -885,7 +1156,12 @@
   }
 </script>
 <script>
-        // P5.js sketch: a scrolling trace of the voice, newest sound on the right
+        // P5.js sketch. Studio voices and notes: the real audio signal, read from the
+        // analyser. Browser voices: a scrolling estimate, newest sound on the right.
+        const WINDOW = 1600;        // audio samples shown, about 35 ms
+        const signal = new Float32Array(4096);
+        let current = [];
+        let echo = [];
         const POINT_GAP = 3;        // pixels between points
         const POINTS_PER_SECOND = 90;
         const trace = [];
@@ -930,6 +1206,27 @@
             trace.shift();
         }
 
+        // Read the waveform that is playing right now, one value per 2 pixels.
+        function readSignal() {
+            const count = Math.floor(width / 2) + 1;
+            if (!studio.ctx) return new Array(count).fill(0);
+            studio.nodes.analyser.getFloatTimeDomainData(signal);
+            // Start where the wave crosses zero going up, so it does not jitter.
+            let start = 0;
+            for (let i = 1; i < signal.length - WINDOW; i += 1) {
+                if (signal[i - 1] < 0 && signal[i] >= 0) { start = i; break; }
+            }
+            return Array.from({ length: count }, (_, i) =>
+                signal[start + Math.floor(i / (count - 1) * (WINDOW - 1))]);
+        }
+
+        function lowEnd(values, reach) {
+            return values.map((_, i) => {
+                const part = values.slice(Math.max(0, i - reach), i + reach + 1);
+                return part.reduce((sum, v) => sum + v, 0) / part.length;
+            });
+        }
+
         function draw() {
             clear();
             translate(0, height / 2);
@@ -946,7 +1243,7 @@
             const mx = mouseX;
             const my = mouseY - height / 2;
 
-            function drawWaveLine(strokeColor, weight, glow, tone, soft, pull) {
+            function drawWaveLine(strokeColor, weight, glow, values, gap, pull) {
                 noFill();
                 stroke(strokeColor);
                 strokeWeight(weight);
@@ -954,9 +1251,9 @@
                 drawingContext.shadowColor = strokeColor;
 
                 beginShape();
-                trace.forEach((point, i) => {
-                    const x = i * POINT_GAP;
-                    let y = constrain(point.tone * tone + point.soft * soft, -0.85, 0.85) * reach;
+                values.forEach((value, i) => {
+                    const x = i * gap;
+                    let y = constrain(value, -0.85, 0.85) * reach;
                     y += Math.sin(x * 0.02 + drift * 1.3) * 2 * pull; // gentle idle drift
                     const d = dist(x, y, mx, my);
                     if (d < 70) y += (my - y) * pow(1 - d / 70, 1.5) * 0.2 * pull;
@@ -965,9 +1262,25 @@
                 endShape();
             }
 
-            drawWaveLine('rgba(135, 206, 250, 0.75)', 2, 10, 0, 0.6, 0.5);
-            drawWaveLine('rgba(147, 112, 219, 0.8)', 1.5, 8, -0.6, 0, 1.5);
-            drawWaveLine('rgba(177, 156, 217, 0.95)', 2.5, 15, 1, 0, 1);
+            const BLUE = 'rgba(135, 206, 250, 0.75)';
+            const VIOLET = 'rgba(147, 112, 219, 0.8)';
+            const LILAC = 'rgba(177, 156, 217, 0.95)';
+            const estimating = voiceTrack.playing || trace.some((point) => Math.abs(point.tone) > 0.01);
+
+            if (estimating) {
+                drawWaveLine(BLUE, 2, 10, trace.map((p) => p.soft * 0.6), POINT_GAP, 0.5);
+                drawWaveLine(VIOLET, 1.5, 8, trace.map((p) => p.tone * -0.6), POINT_GAP, 1.5);
+                drawWaveLine(LILAC, 2.5, 15, trace.map((p) => p.tone), POINT_GAP, 1);
+            } else {
+                const raw = readSignal();
+                const peak = raw.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
+                const zoom = Math.min(2.6, 0.8 / Math.max(peak, 0.01)); // enlarge, never clip
+                current = raw.map((v) => v * zoom);
+                drawWaveLine(BLUE, 2, 10, lowEnd(current, 12), 2, 0.5);  // low end of the signal
+                drawWaveLine(VIOLET, 1.5, 8, echo, 2, 1.5);              // the previous frame
+                drawWaveLine(LILAC, 2.5, 15, current, 2, 1);             // the signal now
+                echo = current;
+            }
         }
 </script>
 </body>
